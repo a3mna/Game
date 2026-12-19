@@ -1,0 +1,54 @@
+'use strict';
+const {test}=require('node:test');
+const assert=require('node:assert/strict');
+const {server,rooms}=require('./server');
+
+test('two-device game, private answer, authoritative timer and permissions',async t=>{
+  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+  t.after(()=>new Promise(resolve=>server.close(resolve)));
+  const base='http://127.0.0.1:'+server.address().port;
+  const api=async (path,{method='GET',token,body}={})=>{
+    const headers={};if(token)headers.Authorization='Bearer '+token;if(body!==undefined)headers['Content-Type']='application/json';
+    const r=await fetch(base+path,{method,headers,body:body===undefined?undefined:JSON.stringify(body)});
+    return {status:r.status,data:await r.json()};
+  };
+  const created=await api('/api/rooms',{method:'POST',body:{names:['أ','ب'],duration:30,rounds:3,cat:'plurals',startTeam:'0'}});
+  assert.equal(created.status,201);
+  const {code,token}=created.data;assert.match(code,/^[A-Z0-9]{6}$/);assert.match(token,/^[a-f0-9]{64}$/);
+  const room='/api/rooms/'+code;
+  let host=created.data.state;
+  const act=async (action,extra={})=>{
+    const r=await api(room+'/action',{method:'POST',token,body:{action,revision:host.revision,...extra}});
+    assert.equal(r.status,200,JSON.stringify(r.data));host=r.data;return host;
+  };
+  await act('configure',{config:{names:['الأحمر','الأخضر'],duration:30,rounds:3,cat:'plurals',startTeam:'0'}});
+  await act('start');
+  assert.equal(host.phase,'playing');assert.equal(host.active,0);assert.ok(host.question.answer);
+  const audience=await api(room);
+  assert.equal(audience.status,200);assert.equal(audience.data.question.question,host.question.question);
+  assert.equal('answer'in audience.data.question,false);
+  assert.equal('token'in audience.data,false);assert.equal('isHost'in audience.data,false);
+  assert.equal((await fetch(base+'/questions.js')).status,404);
+  assert.equal((await fetch(base+'/server.js')).status,404);
+  assert.equal((await api(room+'/action',{method:'POST',body:{action:'correct',revision:host.revision}})).status,403);
+  assert.equal((await api(room,{token:'0'.repeat(64)})).status,403);
+  await new Promise(resolve=>setTimeout(resolve,1100));
+  const later=(await api(room)).data;assert.ok(later.time[0]<29000);assert.equal(later.time[1],30000);
+  const oldRev=host.revision;
+  await act('correct');
+  assert.equal(host.active,1);assert.equal(host.correct[0],1);assert.equal(host.questionCount,2);
+  assert.equal((await api(room+'/action',{method:'POST',token,body:{action:'correct',revision:oldRev}})).status,409);
+  const beforeSkip=host.time[1];
+  await act('skip');assert.equal(host.active,1);assert.ok(host.time[1]<=beforeSkip-3000);
+  await act('pause');assert.equal(host.phase,'paused');const pausedTime=host.time[1];
+  await new Promise(resolve=>setTimeout(resolve,350));assert.equal((await api(room)).data.time[1],pausedTime);
+  await act('resume');assert.equal(host.phase,'playing');
+  rooms.get(code).time[1]=1500;
+  await act('skip');assert.equal(host.phase,'roundOver');assert.equal(host.winner,0);assert.deepEqual(host.wins,[1,0]);
+  await act('next');assert.equal(host.round,2);assert.equal(host.active,1);assert.equal(host.phase,'playing');
+  rooms.get(code).time[1]=100;
+  await new Promise(resolve=>setTimeout(resolve,300));
+  host=(await api(room,{token})).data;
+  assert.equal(host.phase,'matchOver');assert.equal(host.matchWinner,0);assert.deepEqual(host.wins,[2,0]);
+  await act('reset');assert.equal(host.phase,'waiting');assert.equal(host.question,null);assert.deepEqual(host.wins,[0,0]);
+});
